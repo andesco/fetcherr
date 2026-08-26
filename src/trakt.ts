@@ -473,6 +473,23 @@ export async function syncTraktWatchlist(): Promise<{ synced: number; total: num
   return { synced, total: items.length }
 }
 
+export async function removeTraktWatchlistItem(mediaType: 'movie' | 'show', tmdbId: number): Promise<void> {
+  if (!config.traktClientId) throw new Error('Trakt is not configured')
+
+  const accessToken = await getValidToken()
+  if (!accessToken) throw new Error('Trakt is not connected')
+
+  const key = mediaType === 'movie' ? 'movies' : 'shows'
+  const { status } = await traktRequest(
+    'POST',
+    '/sync/watchlist/remove',
+    { [key]: [{ ids: { tmdb: tmdbId } }] },
+    accessToken,
+  )
+  assertTraktOk(status, `removing ${mediaType} ${tmdbId} from watchlist`)
+  clearTraktAuthError()
+}
+
 // ── Shows watchlist sync ───────────────────────────────────────────────────────
 
 interface TraktShowWatchlistItem {

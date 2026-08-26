@@ -7,10 +7,10 @@ import {
   addSourceItem, getEffectiveShowMode, getMovieByTmdbId, getShowByTmdbId, getSetting,
   getLatestSeasonNumberForShow, getEpisodesForShow, getMovieEligibleDate, getMovieReleaseModeForLibrary,
   getManualMovieAvailabilityOverride, materializeMovieReleaseModeForExistingLibrary,
-  countHiddenLibraryItems, hasAnySourceItem, hasSourceItem, hideLibraryItem, isLibraryItemHidden,
+  countHiddenLibraryItems, hasAnySourceItem, hasSourceItem, isLibraryItemHidden,
   listAiredShowTmdbIds, listHiddenLibraryItems, listManualMovieAvailabilityOverrides,
   listManualShowSubscriptionsById, listMovieReleaseModePreferences, listSourceKeysForItem, listSourceKeysForItems,
-  pruneOrphanedMovies, pruneOrphanedShows, removeSourceItem, setManualMovieAvailabilityOverride,
+  setManualMovieAvailabilityOverride,
   setMovieReleaseModePreference,
   setSetting, upsertManualShowSubscription, isMovieAvailable, isMovieVisibleToLibrary,
   canUserAccessMovie, canUserAccessShow, createUser, deleteUser, listUsers, unhideLibraryItem, updateUser,
@@ -28,6 +28,7 @@ import { cleanupRemovedTraktListSources, fetchTraktUserLists } from '../trakt.js
 import { cleanupRemovedMdblistListSources, normalizeMdblistEntries } from '../mdblist.js'
 import { syncAllDiscoverCategories, removeAllDiscoverSourceItems } from '../discover.js'
 import { getProviderFetchMetrics } from '../sootio.js'
+import { removeLibraryItem } from '../library-actions.js'
 
 const __dir = dirname(fileURLToPath(import.meta.url))
 
@@ -1274,42 +1275,21 @@ export async function uiRoutes(app: FastifyInstance) {
     if (!user || user.role !== 'admin') return reply.code(403).send({ error: 'Admin access required' })
     const body = (req.body ?? {}) as { tmdbId?: number; type?: string }
     const { tmdbId, type } = body
-    if (!tmdbId || !type) return reply.code(400).send({ error: 'tmdbId and type required' })
-
-    if (type === 'movie') {
-      setManualMovieAvailabilityOverride(tmdbId, false)
-      const sourceKeys = listSourceKeysForItem('movie', tmdbId)
-      const listBacked = sourceKeys.some(isListSourceKey)
-      const removed = removeSourceItem('manual:ui', 'movie', tmdbId)
-      if (listBacked) hideLibraryItem('movie', tmdbId)
-      const pruned = listBacked ? 0 : pruneOrphanedMovies([tmdbId])
-      const stillPresent = !!getMovieByTmdbId(tmdbId)
-      return {
-        ok: true,
-        removedManual: removed > 0,
-        hidden: listBacked,
-        removedFromLibrary: listBacked || pruned > 0,
-        stillPresent,
-      }
+    if (typeof tmdbId !== 'number' || !Number.isInteger(tmdbId) || tmdbId <= 0 || !type) {
+      return reply.code(400).send({ error: 'a positive integer tmdbId and type are required' })
     }
 
-    if (type === 'tv') {
-      const sourceKeys = listSourceKeysForItem('show', tmdbId)
-      const listBacked = sourceKeys.some(isListSourceKey)
-      const removed = removeSourceItem('manual:ui', 'show', tmdbId)
-      if (listBacked) hideLibraryItem('show', tmdbId)
-      const pruned = listBacked ? 0 : pruneOrphanedShows([tmdbId])
-      const stillPresent = !!getShowByTmdbId(tmdbId)
-      return {
-        ok: true,
-        removedManual: removed > 0,
-        hidden: listBacked,
-        removedFromLibrary: listBacked || pruned > 0,
-        stillPresent,
-      }
-    }
+    if (type !== 'movie' && type !== 'tv') return reply.code(400).send({ error: 'type must be movie or tv' })
+    const mediaType = type === 'movie' ? 'movie' : 'show'
+    if (!hasAnySourceItem(mediaType, tmdbId)) return reply.code(404).send({ error: 'Library item not found' })
 
-    return reply.code(400).send({ error: 'type must be movie or tv' })
+    try {
+      const result = await removeLibraryItem(mediaType, tmdbId)
+      return { ok: true, ...result }
+    } catch (err) {
+      app.log.warn(`library: failed to delete ${type} ${tmdbId} via UI: ${String(err)}`)
+      return reply.code(502).send({ error: 'Unable to remove item from its source' })
+    }
   })
 
   app.post('/ui/library/unhide', async (req, reply) => {

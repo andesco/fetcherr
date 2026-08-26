@@ -26,6 +26,7 @@ import { mdblistListPathFromUrl } from '../mdblist.js'
 import { fetchStremioMeta, searchStremioMetas, type StremioMediaType, type StremioMeta } from '../sootio.js'
 import { searchTraktMetas } from '../trakt.js'
 import { PLAYBACK_PROFILES, playbackProfileForKey, type PlaybackProfile } from '../playback-profiles.js'
+import { removeLibraryItem } from '../library-actions.js'
 
 // ── ID helpers ────────────────────────────────────────────────────────────────
 // Real Jellyfin uses GUIDs for all IDs. Infuse validates this client-side.
@@ -177,6 +178,11 @@ function idToTmdb(id: string): number {
   if (m) return parseInt(m[1], 16)
   const n = parseInt(id)           // backward-compat for numeric string IDs
   return isNaN(n) ? 0 : n
+}
+
+function idToMovieTmdb(id: string): number | null {
+  const m = id.match(/^00000000-0000-4000-8000-([0-9a-f]{12})$/i)
+  return m ? parseInt(m[1], 16) : null
 }
 
 function showTmdbToId(tmdbId: number): string {
@@ -1480,7 +1486,7 @@ function movieToItem(m: Movie, userId = DEFAULT_ADMIN_USER_ID) {
     LocationType:       'FileSystem',
     PlayAccess:         'Full',
     IsPlayable:         true,
-    CanDelete:          false,
+    CanDelete:          canDeleteLibraryItem(userId),
     CanDownload:        false,
     ProductionYear:     m.year,
     Overview:           m.overview,
@@ -1517,6 +1523,10 @@ function movieToItem(m: Movie, userId = DEFAULT_ADMIN_USER_ID) {
   }
 }
 
+function canDeleteLibraryItem(userId: string): boolean {
+  return userId === DEFAULT_ADMIN_USER_ID || getUserById(userId)?.role === 'admin'
+}
+
 function showToSeriesItem(s: Show, userId = DEFAULT_ADMIN_USER_ID) {
   const genres: string[] = JSON.parse(s.genres || '[]')
   const id = showTmdbToId(s.tmdbId)
@@ -1536,7 +1546,7 @@ function showToSeriesItem(s: Show, userId = DEFAULT_ADMIN_USER_ID) {
     LocationType:       'FileSystem',
     PlayAccess:         'Full',
     IsPlayable:         false,
-    CanDelete:          false,
+    CanDelete:          canDeleteLibraryItem(userId),
     CanDownload:        false,
     ProductionYear:     s.year,
     Overview:           s.overview,
@@ -2489,6 +2499,7 @@ function jellyfinUser(user: AppUser, serverId = SERVER_GUID, serverName = config
       IsAdministrator: user.role === 'admin',
       EnableAllFolders: true,
       EnableMediaPlayback: true,
+      EnableContentDeletion: user.role === 'admin',
       AuthenticationProviderId: 'Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider',
       PasswordResetProviderId:   'Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider',
     },
@@ -3537,6 +3548,44 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     const user = requireRequestUser(req.headers, reply as never)
     if (!user) return
     return handleItem((req.params as { itemId: string }).itemId, reply as never, user, req.headers)
+  })
+
+  async function handleDeleteLibraryItem(
+    itemId: string,
+    headers: Record<string, string | string[] | undefined>,
+    reply: FastifyReply,
+  ) {
+    const user = requireRequestUser(headers, reply)
+    if (!user) return
+    if (user.role !== 'admin') return reply.code(403).send({ error: 'Admin access required' })
+
+    const showTmdbId = idToShowTmdb(itemId)
+    const movieTmdbId = idToMovieTmdb(itemId)
+    const mediaType = showTmdbId ? 'show' : movieTmdbId ? 'movie' : null
+    const tmdbId = showTmdbId || movieTmdbId
+    if (!mediaType || !tmdbId || !hasAnySourceItem(mediaType, tmdbId)) {
+      return reply.code(404).send({ error: 'Library item not found' })
+    }
+
+    try {
+      const result = await removeLibraryItem(mediaType, tmdbId)
+      app.log.info(
+        `library: deleted ${mediaType} ${tmdbId} via Jellyfin${result.removedWatchlist ? ' and removed it from the Trakt watchlist' : ''}`,
+      )
+      return reply.code(204).send()
+    } catch (err) {
+      app.log.warn(`library: failed to delete ${mediaType} ${tmdbId} via Jellyfin: ${String(err)}`)
+      return reply.code(502).send({ error: 'Unable to remove item from its source' })
+    }
+  }
+
+  app.delete('/Items/:id', async (req, reply) => {
+    const { id } = req.params as { id: string }
+    return handleDeleteLibraryItem(id, req.headers, reply)
+  })
+  app.delete('/Users/:userId/Items/:itemId', async (req, reply) => {
+    const { itemId } = req.params as { itemId: string }
+    return handleDeleteLibraryItem(itemId, req.headers, reply)
   })
 
   // Seasons list for a series — Infuse calls this when opening a show
