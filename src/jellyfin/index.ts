@@ -8,8 +8,8 @@ import {
   listMovies, countMovies, getMovieByTmdbId,
   listUsers, getUserData, saveProgress, markPlayed, markUnplayed, listResumeItemIds, countResumeItems, getAllPlayedItemIds,
   getEffectiveShowMode, listShows, countShows, getShowByTmdbId,
-  getSeasonsForShow, getSeason, getEpisodesForSeason, getAiredEpisodesForSeason, isMovieVisibleToLibrary, isEpisodeVisibleToLibrary, hasAnySourceItem,
-  authEnabled, canUserAccessKnownRating, canUserAccessMovie, canUserAccessShow, getDb, getUserById, getUserByUsername, hasRatingLimit, verifyUserCredentials, DEFAULT_ADMIN_USER_ID, isLibraryItemHidden, listSourceItems, getPersonProfilePath, type AppUser,
+  getSeasonsForShow, getSeason, getEpisodesForSeason, getAiredEpisodesForSeason, isMovieAvailable, isMovieVisibleToLibrary, isEpisodeVisibleToLibrary, hasAnySourceItem, hasSourceItem,
+  authEnabled, canUserAccessKnownRating, canUserAccessMovie, canUserAccessShow, getDb, getUserById, getUserByUsername, hasRatingLimit, verifyUserCredentials, DEFAULT_ADMIN_USER_ID, hideSourceItem, isLibraryItemHidden, isSourceItemHidden, listSourceItems, getPersonProfilePath, type AppUser,
 } from '../db.js'
 import {
   fetchMovieByTmdbId, posterUrl,
@@ -169,6 +169,18 @@ type ImageQuery = {
   quality?: string
 }
 
+type CollectionMediaType = 'movie' | 'show'
+
+type CollectionItemRef = {
+  id: string
+  sourceKey: string
+  mediaType: CollectionMediaType
+  tmdbId: number
+  parentId: string
+}
+
+const collectionItemRefs = new Map<string, CollectionItemRef>()
+
 function tmdbToId(tmdbId: number): string {
   return `00000000-0000-4000-8000-${tmdbId.toString(16).padStart(12, '0')}`
 }
@@ -192,6 +204,75 @@ function showTmdbToId(tmdbId: number): string {
 function idToShowTmdb(id: string): number | null {
   const m = id.match(/^00000000-0000-4000-8001-([0-9a-f]{12})$/i)
   return m ? parseInt(m[1], 16) : null
+}
+
+function collectionItemIdFor(
+  sourceKey: string,
+  mediaType: CollectionMediaType,
+  tmdbId: number,
+  parentId: string,
+): string {
+  const digest = createHash('md5')
+    .update(`fetcherr:collection-item:${sourceKey}:${mediaType}:${tmdbId}:${parentId}`)
+    .digest('hex')
+    .slice(0, 12)
+  const id = `00000000-0000-4000-800e-${digest}`
+  collectionItemRefs.set(id, { id, sourceKey, mediaType, tmdbId, parentId })
+  return id
+}
+
+function configuredCollectionItemContexts(): Array<{ sourceKey: string; parentId: string }> {
+  const contexts: Array<{ sourceKey: string; parentId: string }> = []
+  const seen = new Set<string>()
+  const add = (sourceKey: string, parentId: string): void => {
+    const key = `${sourceKey}|${parentId}`
+    if (seen.has(key)) return
+    seen.add(key)
+    contexts.push({ sourceKey, parentId })
+  }
+
+  for (const slug of config.traktLists) {
+    const presentation = traktListPresentation(slug)
+    const sourceKey = `trakt:list:${slug}`
+    if (presentation.showAsFolder) add(sourceKey, traktFolderSlugToId(slug))
+    if (presentation.showAsCollection) add(sourceKey, traktCollectionSlugToId(slug))
+  }
+
+  for (const entry of config.mdblistLists) {
+    const presentation = mdblistListPresentation(entry)
+    const path = mdblistListPathFromUrl(entry.url)
+    const sourceKey = mdblistFolderSourceKey(entry.url)
+    if (presentation.showAsFolder) add(sourceKey, mdblistFolderIdFromPath(path))
+    if (presentation.showAsCollection) add(sourceKey, mdblistCollectionIdFromPath(path))
+  }
+
+  if (isDiscoverFolderVisible() || isDiscoverCollectionVisible()) {
+    for (const def of DISCOVER_CATEGORIES) {
+      const sourceKey = discoverSourceKey(def.slug)
+      if (isDiscoverFolderVisible()) add(sourceKey, DISCOVER_CATEGORY_FOLDER_IDS[def.slug])
+      if (isDiscoverCollectionVisible()) add(sourceKey, DISCOVER_CATEGORY_COLLECTION_IDS[def.slug])
+    }
+  }
+
+  return contexts
+}
+
+function collectionItemRefForId(id: string): CollectionItemRef | null {
+  const cached = collectionItemRefs.get(id)
+  if (cached) return cached
+  if (!/^00000000-0000-4000-800e-[0-9a-f]{12}$/i.test(id)) return null
+
+  for (const context of configuredCollectionItemContexts()) {
+    for (const item of listSourceItems(context.sourceKey)) {
+      const expected = collectionItemIdFor(context.sourceKey, item.mediaType, item.tmdbId, context.parentId)
+      if (expected === id) return collectionItemRefs.get(expected) ?? null
+    }
+  }
+  return null
+}
+
+function canonicalIdForCollectionItem(ref: CollectionItemRef): string {
+  return ref.mediaType === 'movie' ? tmdbToId(ref.tmdbId) : showTmdbToId(ref.tmdbId)
 }
 
 function personTmdbToId(tmdbId: number): string {
@@ -222,6 +303,8 @@ function idToSearchShowTmdb(id: string): number | null {
 }
 
 function normalizePlaybackItemId(itemId: string): string {
+  const collectionItem = collectionItemRefForId(itemId)
+  if (collectionItem) return canonicalIdForCollectionItem(collectionItem)
   return itemId
 }
 
@@ -705,7 +788,8 @@ function runtimeTicksForItem(itemId: string): number | null {
     return episode ? (episode.runtimeMins || 45) * 60 * 10_000_000 : null
   }
 
-  const tmdbId = idToTmdb(itemId)
+  const collectionItem = collectionItemRefForId(itemId)
+  const tmdbId = collectionItem?.mediaType === 'movie' ? collectionItem.tmdbId : idToTmdb(itemId)
   if (!tmdbId) return null
   const movie = getMovieByTmdbId(tmdbId)
   return movie ? (movie.runtimeMins || 90) * 60 * 10_000_000 : null
@@ -790,8 +874,9 @@ function idToDiscoverCollectionSlug(id: string | null | undefined): string | nul
 }
 
 function discoverCategoryMembers(user: AppUser, slug: string): CollectionMember[] {
-  return listSourceItems(discoverSourceKey(slug)).filter(item => {
-    if (isLibraryItemHidden(item.mediaType, item.tmdbId)) return false
+  const sourceKey = discoverSourceKey(slug)
+  return listSourceItems(sourceKey).filter(item => {
+    if (isSourceItemHidden(sourceKey, item.mediaType, item.tmdbId)) return false
     if (item.mediaType === 'movie') {
       const movie = getMovieByTmdbId(item.tmdbId)
       return !!movie && canUserAccessMovie(user, movie)
@@ -801,17 +886,24 @@ function discoverCategoryMembers(user: AppUser, slug: string): CollectionMember[
   })
 }
 
-async function discoverCategoryContents(slug: string, user: AppUser): Promise<Record<string, unknown>[]> {
+async function discoverCategoryContents(slug: string, user: AppUser, parentId: string): Promise<Record<string, unknown>[]> {
   const members = discoverCategoryMembers(user, slug)
+  const sourceKey = discoverSourceKey(slug)
   const items: Record<string, unknown>[] = []
   for (const member of members) {
     if (member.mediaType === 'movie') {
       const movie = getMovieByTmdbId(member.tmdbId)
-      if (movie && canUserAccessMovie(user, movie)) items.push(movieToItem(movie, user.id))
+      if (movie && canUserAccessMovie(user, movie)) {
+        const itemId = collectionItemIdFor(sourceKey, 'movie', movie.tmdbId, parentId)
+        items.push({ ...movieToItem(movie, user.id, itemId), ParentId: parentId })
+      }
       continue
     }
     const show = getShowByTmdbId(member.tmdbId) ?? await fetchShowByTmdbId(member.tmdbId)
-    if (show && canUserAccessShow(user, show)) items.push(showToSeriesItem(show, user.id))
+    if (show && canUserAccessShow(user, show)) {
+      const itemId = collectionItemIdFor(sourceKey, 'show', show.tmdbId, parentId)
+      items.push({ ...showToSeriesItem(show, user.id, itemId), ParentId: parentId })
+    }
   }
   return items
 }
@@ -966,8 +1058,9 @@ function dateCreatedForSourcePosition(syncedAt: string | undefined, sourcePositi
 }
 
 function mdblistFolderMembers(user: AppUser, listUrl: string): CollectionMember[] {
-  return listSourceItems(mdblistFolderSourceKey(listUrl)).filter(item => {
-    if (isLibraryItemHidden(item.mediaType, item.tmdbId)) return false
+  const sourceKey = mdblistFolderSourceKey(listUrl)
+  return listSourceItems(sourceKey).filter(item => {
+    if (isSourceItemHidden(sourceKey, item.mediaType, item.tmdbId)) return false
     if (item.mediaType === 'movie') {
       const movie = getMovieByTmdbId(item.tmdbId)
       return !!movie && canUserAccessMovie(user, movie)
@@ -1059,15 +1152,24 @@ function sortCollectionItems<T extends Record<string, unknown>>(items: T[], sort
   return [...items].sort((a, b) => compare(a, b) * direction)
 }
 
-async function mdblistFolderContents(listUrl: string, user: AppUser, sortBy?: string, sortOrder?: string) {
+async function mdblistFolderContents(
+  listUrl: string,
+  user: AppUser,
+  parentId: string,
+  sortBy?: string,
+  sortOrder?: string,
+) {
   const members = mdblistFolderMembers(user, listUrl)
+  const sourceKey = mdblistFolderSourceKey(listUrl)
   const items: Array<Record<string, unknown>> = []
   for (const member of members) {
     if (member.mediaType === 'movie') {
       const movie = getMovieByTmdbId(member.tmdbId)
       if (movie && canUserAccessMovie(user, movie)) {
+        const itemId = collectionItemIdFor(sourceKey, 'movie', movie.tmdbId, parentId)
         items.push({
-          ...movieToItem(movie, user.id),
+          ...movieToItem(movie, user.id, itemId),
+          ParentId: parentId,
           DateCreated: dateCreatedForSourcePosition(member.syncedAt, member.sourcePosition),
           SourcePosition: member.sourcePosition ?? 0,
         })
@@ -1076,9 +1178,11 @@ async function mdblistFolderContents(listUrl: string, user: AppUser, sortBy?: st
     }
     const show = getShowByTmdbId(member.tmdbId) ?? await fetchShowByTmdbId(member.tmdbId)
     if (show && canUserAccessShow(user, show)) {
-      const item = showToSeriesItem(show, user.id)
+      const itemId = collectionItemIdFor(sourceKey, 'show', show.tmdbId, parentId)
+      const item = showToSeriesItem(show, user.id, itemId)
       items.push({
         ...item,
+        ParentId: parentId,
         DateCreated: dateCreatedForSourcePosition(member.syncedAt, member.sourcePosition),
         EpisodeAddedDate: latestEpisodeAddedDate(show.tmdbId),
         SourcePosition: member.sourcePosition ?? 0,
@@ -1111,9 +1215,10 @@ function traktCollectionSourceKey(slug: string): string {
 }
 
 function collectionMembersForUser(user: AppUser, slug: string): CollectionMember[] {
-  return listSourceItems(traktCollectionSourceKey(slug))
+  const sourceKey = traktCollectionSourceKey(slug)
+  return listSourceItems(sourceKey)
     .filter(item => {
-      if (isLibraryItemHidden(item.mediaType, item.tmdbId)) return false
+      if (isSourceItemHidden(sourceKey, item.mediaType, item.tmdbId)) return false
       if (item.mediaType === 'movie') {
         const movie = getMovieByTmdbId(item.tmdbId)
         return !!movie && canUserAccessMovie(user, movie)
@@ -1164,17 +1269,24 @@ function traktCollectionToItem(slug: string, user: AppUser) {
   return buildTraktCollectionItem(slug, collectionMembersForUser(user, slug), user.id)
 }
 
-async function traktCollectionContents(slug: string, user: AppUser) {
+async function traktCollectionContents(slug: string, user: AppUser, parentId: string) {
   const members = collectionMembersForUser(user, slug)
+  const sourceKey = traktCollectionSourceKey(slug)
   const items = []
   for (const member of members) {
     if (member.mediaType === 'movie') {
       const movie = getMovieByTmdbId(member.tmdbId)
-      if (movie && canUserAccessMovie(user, movie)) items.push(movieToItem(movie, user.id))
+      if (movie && canUserAccessMovie(user, movie)) {
+        const itemId = collectionItemIdFor(sourceKey, 'movie', movie.tmdbId, parentId)
+        items.push({ ...movieToItem(movie, user.id, itemId), ParentId: parentId })
+      }
       continue
     }
     const show = getShowByTmdbId(member.tmdbId) ?? await fetchShowByTmdbId(member.tmdbId)
-    if (show && canUserAccessShow(user, show)) items.push(showToSeriesItem(show, user.id))
+    if (show && canUserAccessShow(user, show)) {
+      const itemId = collectionItemIdFor(sourceKey, 'show', show.tmdbId, parentId)
+      items.push({ ...showToSeriesItem(show, user.id, itemId), ParentId: parentId })
+    }
   }
   return items.sort((a, b) => String(a.SortName ?? a.Name ?? '').localeCompare(String(b.SortName ?? b.Name ?? '')))
 }
@@ -1483,11 +1595,11 @@ function virtualProfileMediaSources(itemId: string, runtimeTicks: number, hasPla
     }
   })
 }
-function movieToItem(m: Movie, userId = DEFAULT_ADMIN_USER_ID) {
+function movieToItem(m: Movie, userId = DEFAULT_ADMIN_USER_ID, itemId = tmdbToId(m.tmdbId)) {
   const genres: string[] = JSON.parse(m.genres || '[]')
   const runtimeTicks = (m.runtimeMins || 90) * 60 * 10_000_000
   const fakePath = `/movies/${m.title.replace(/[/\\:*?"<>|]/g, '')} (${m.year}).mkv`
-  const id = tmdbToId(m.tmdbId)
+  const id = itemId
   const ud = getUserData(id, userId)
   const posterTag = m.posterPath ? m.posterPath.replace(/\W/g, '').slice(0, 16) : undefined
   const thumbTag = (m.backdropPath || m.posterPath) ? (m.backdropPath || m.posterPath).replace(/\W/g, '').slice(0, 16) : undefined
@@ -1545,9 +1657,9 @@ function canDeleteLibraryItem(userId: string): boolean {
   return userId === DEFAULT_ADMIN_USER_ID || getUserById(userId)?.role === 'admin'
 }
 
-function showToSeriesItem(s: Show, userId = DEFAULT_ADMIN_USER_ID) {
+function showToSeriesItem(s: Show, userId = DEFAULT_ADMIN_USER_ID, itemId = showTmdbToId(s.tmdbId)) {
   const genres: string[] = JSON.parse(s.genres || '[]')
-  const id = showTmdbToId(s.tmdbId)
+  const id = itemId
   const ud = getUserData(id, userId)
   const showMode = getEffectiveShowMode(s.tmdbId)
   const childCount = showMode.mode === 'latest' ? 1 : s.numSeasons
@@ -2269,8 +2381,11 @@ async function buildSearchResultItems(
 }
 
 async function buildSimilarItems(itemId: string, user: AppUser, limit: number) {
-  const movieTmdbId = idToSearchMovieTmdb(itemId) ?? idToTmdb(itemId)
-  const showTmdbId = idToSearchShowTmdb(itemId) ?? idToShowTmdb(itemId)
+  const collectionItem = collectionItemRefForId(itemId)
+  const movieTmdbId = idToSearchMovieTmdb(itemId)
+    ?? (collectionItem?.mediaType === 'movie' ? collectionItem.tmdbId : idToTmdb(itemId))
+  const showTmdbId = idToSearchShowTmdb(itemId)
+    ?? (collectionItem?.mediaType === 'show' ? collectionItem.tmdbId : idToShowTmdb(itemId))
 
   if (movieTmdbId) {
     const recIds = await fetchMovieRecommendations(movieTmdbId, limit)
@@ -2886,6 +3001,7 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     )
     const limit           = q.limit ? parseInt(q.limit) : 10_000
     const offset          = parseInt(q.startindex ?? '0')
+    const scopedParent    = ParentId ? collectionItemRefForId(ParentId) : null
 
     if (opts.searchOnly && SearchTerm) {
       return buildSearchResultItems(SearchTerm, includeTypes, SortBy, SortOrder, limit, offset, user, true, excludedLocationTypes)
@@ -2974,9 +3090,11 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     }
 
     // ── Series ID: list seasons ────────────────────────────────────────────────
-    const seriesRef = ParentId ? idToShowTmdb(ParentId) : null
+    const seriesRef = ParentId
+      ? idToShowTmdb(ParentId) ?? (scopedParent?.mediaType === 'show' ? scopedParent.tmdbId : null)
+      : null
     if (seriesRef) {
-      if (isLibraryItemHidden('show', seriesRef)) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
+      if (!scopedParent && isLibraryItemHidden('show', seriesRef)) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
       const show = getShowByTmdbId(seriesRef) ?? await fetchShowByTmdbId(seriesRef)
       if (!show) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
       if (!canUserAccessShow(user, show)) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
@@ -2988,7 +3106,6 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     // ── Season ID: list episodes ───────────────────────────────────────────────
     const seasonRef = ParentId ? idToSeason(ParentId) : null
     if (seasonRef) {
-      if (isLibraryItemHidden('show', seasonRef.showTmdbId)) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
       const show = getShowByTmdbId(seasonRef.showTmdbId) ?? await fetchShowByTmdbId(seasonRef.showTmdbId)
       if (!show) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
       if (!canUserAccessShow(user, show)) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
@@ -3006,23 +3123,23 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
 
     const mdblistUrl = mdblistFolderUrlForId(ParentId)
     if (mdblistUrl) {
-      const items = await mdblistFolderContents(mdblistUrl, user, SortBy, SortOrder)
+      const items = await mdblistFolderContents(mdblistUrl, user, ParentId!, SortBy, SortOrder)
       return { Items: pagedItems(items, offset, limit), TotalRecordCount: items.length, StartIndex: offset }
     }
     const mdblistCollectionUrl = mdblistCollectionUrlForId(ParentId)
     if (mdblistCollectionUrl) {
-      const items = await mdblistFolderContents(mdblistCollectionUrl, user, SortBy, SortOrder)
+      const items = await mdblistFolderContents(mdblistCollectionUrl, user, ParentId!, SortBy, SortOrder)
       return { Items: pagedItems(items, offset, limit), TotalRecordCount: items.length, StartIndex: offset }
     }
 
     const folderSlug = ParentId ? idToTraktFolderSlug(ParentId) : null
     if (folderSlug && isTraktEntryVisible(folderSlug)) {
-      const items = await traktCollectionContents(folderSlug, user)
+      const items = await traktCollectionContents(folderSlug, user, ParentId!)
       return { Items: pagedItems(items, offset, limit), TotalRecordCount: items.length, StartIndex: offset }
     }
     const collectionSlug = ParentId ? idToTraktCollectionSlug(ParentId) : null
     if (collectionSlug && isTraktEntryCollection(collectionSlug)) {
-      const items = await traktCollectionContents(collectionSlug, user)
+      const items = await traktCollectionContents(collectionSlug, user, ParentId!)
       return { Items: pagedItems(items, offset, limit), TotalRecordCount: items.length, StartIndex: offset }
     }
 
@@ -3032,12 +3149,12 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     }
     const discoverFolderSlug = idToDiscoverFolderSlug(ParentId)
     if (discoverFolderSlug) {
-      const items = await discoverCategoryContents(discoverFolderSlug, user)
+      const items = await discoverCategoryContents(discoverFolderSlug, user, ParentId!)
       return { Items: pagedItems(items, offset, limit), TotalRecordCount: items.length, StartIndex: offset }
     }
     const discoverCollectionSlug = idToDiscoverCollectionSlug(ParentId)
     if (discoverCollectionSlug) {
-      const items = await discoverCategoryContents(discoverCollectionSlug, user)
+      const items = await discoverCategoryContents(discoverCollectionSlug, user, ParentId!)
       return { Items: pagedItems(items, offset, limit), TotalRecordCount: items.length, StartIndex: offset }
     }
 
@@ -3363,6 +3480,31 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     if (id === SEARCH_DISABLED_ITEM_ID) {
       return searchDisabledItem('')
     }
+
+    const collectionItem = collectionItemRefForId(id)
+    if (collectionItem && hasSourceItem(collectionItem.sourceKey, collectionItem.mediaType, collectionItem.tmdbId)) {
+      if (collectionItem.mediaType === 'movie') {
+        const movie = getMovieByTmdbId(collectionItem.tmdbId) ?? await fetchMovieByTmdbId(collectionItem.tmdbId)
+        if (!movie || !canUserAccessMovie(currentUser, movie)) return reply.code(404).send({ error: 'Not found' })
+        const item = movieToItem(movie, currentUser.id, collectionItem.id) as Record<string, unknown>
+        item.ParentId = collectionItem.parentId
+        if (!movie.imdbId) return item
+        return addMovieDetailMediaSources(item, headers, {
+          itemId: id,
+          sourceId: id,
+          imdbId: movie.imdbId,
+          name: movie.title,
+          runtimeTicks: (movie.runtimeMins || 90) * 60 * 10_000_000,
+        })
+      }
+
+      const show = getShowByTmdbId(collectionItem.tmdbId) ?? await fetchShowByTmdbId(collectionItem.tmdbId)
+      if (!show || !canUserAccessShow(currentUser, show)) return reply.code(404).send({ error: 'Not found' })
+      const item = showToSeriesItem(show, currentUser.id, collectionItem.id) as Record<string, unknown>
+      item.ParentId = collectionItem.parentId
+      return item
+    }
+
     // Collection folders
     if (id === MOVIES_FOLDER_ID) {
       const n = filterMoviesForUser(currentUser, listMovies({ limit: 10_000, offset: 0, userId: currentUser.id, ...apiLibraryFilter() })).length
@@ -3461,7 +3603,6 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     // Episode
     const epRef = idToEpisode(id)
     if (epRef) {
-      if (isLibraryItemHidden('show', epRef.showTmdbId)) return reply.code(404).send({ error: 'Not found' })
       const show = getShowByTmdbId(epRef.showTmdbId) ?? await fetchShowByTmdbId(epRef.showTmdbId)
       if (!show) return reply.code(404).send({ error: 'Not found' })
       if (!canUserAccessShow(currentUser, show)) return reply.code(404).send({ error: 'Not found' })
@@ -3488,7 +3629,6 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     // Season
     const seasonRef = idToSeason(id)
     if (seasonRef) {
-      if (isLibraryItemHidden('show', seasonRef.showTmdbId)) return reply.code(404).send({ error: 'Not found' })
       const show = getShowByTmdbId(seasonRef.showTmdbId) ?? await fetchShowByTmdbId(seasonRef.showTmdbId)
       if (!show) return reply.code(404).send({ error: 'Not found' })
       if (!canUserAccessShow(currentUser, show)) return reply.code(404).send({ error: 'Not found' })
@@ -3577,6 +3717,18 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     if (!user) return
     if (user.role !== 'admin') return reply.code(403).send({ error: 'Admin access required' })
 
+    const collectionItem = collectionItemRefForId(itemId)
+    if (collectionItem) {
+      if (!hasSourceItem(collectionItem.sourceKey, collectionItem.mediaType, collectionItem.tmdbId)) {
+        return reply.code(404).send({ error: 'Collection item not found' })
+      }
+      hideSourceItem(collectionItem.sourceKey, collectionItem.mediaType, collectionItem.tmdbId)
+      app.log.info(
+        `library: hid ${collectionItem.mediaType} ${collectionItem.tmdbId} from source ${collectionItem.sourceKey} via Jellyfin`,
+      )
+      return reply.code(204).send()
+    }
+
     const configuredList = configuredListTargetForId(itemId)
     if (configuredList) {
       try {
@@ -3644,9 +3796,10 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     const searchShowTmdbId = idToSearchShowTmdb(seriesId)
     if (searchShowTmdbId) return { Items: [], TotalRecordCount: 0, StartIndex: 0 }
     return withReadCache(`show-seasons:${user.id}:${seriesId}`, async () => {
-      const showTmdbId = idToShowTmdb(seriesId)
+      const collectionItem = collectionItemRefForId(seriesId)
+      const showTmdbId = collectionItem?.mediaType === 'show' ? collectionItem.tmdbId : idToShowTmdb(seriesId)
       if (!showTmdbId) return reply.code(404).send({ error: 'Not found' })
-      if (isLibraryItemHidden('show', showTmdbId)) return reply.code(404).send({ error: 'Not found' })
+      if (!collectionItem && isLibraryItemHidden('show', showTmdbId)) return reply.code(404).send({ error: 'Not found' })
       const show = getShowByTmdbId(showTmdbId) ?? await fetchShowByTmdbId(showTmdbId)
       if (!show) return reply.code(404).send({ error: 'Not found' })
       if (!canUserAccessShow(user, show)) return reply.code(404).send({ error: 'Not found' })
@@ -3686,10 +3839,11 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     const searchShowTmdbId = idToSearchShowTmdb(seriesId)
     if (searchShowTmdbId) return { Items: [], TotalRecordCount: 0, StartIndex: 0 }
     return withReadCache(`show-episodes:${user.id}:${seriesId}:${SeasonId ?? 'all'}`, async () => {
+      const collectionItem = collectionItemRefForId(seriesId)
       const pathSeasonRef = idToSeason(seriesId)
-      const showTmdbId = pathSeasonRef?.showTmdbId ?? idToShowTmdb(seriesId)
+      const showTmdbId = pathSeasonRef?.showTmdbId ?? (collectionItem?.mediaType === 'show' ? collectionItem.tmdbId : idToShowTmdb(seriesId))
       if (!showTmdbId) return reply.code(404).send({ error: 'Not found' })
-      if (isLibraryItemHidden('show', showTmdbId)) return reply.code(404).send({ error: 'Not found' })
+      if (!collectionItem && isLibraryItemHidden('show', showTmdbId)) return reply.code(404).send({ error: 'Not found' })
       const show = getShowByTmdbId(showTmdbId) ?? await fetchShowByTmdbId(showTmdbId)
       if (!show) return reply.code(404).send({ error: 'Not found' })
       if (!canUserAccessShow(user, show)) return reply.code(404).send({ error: 'Not found' })
@@ -3740,6 +3894,27 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       const representative = bestRootFolderImage(id, rootFolderUser)
       if (!representative) return reply.code(404).send()
       return sendImageUrl(reply, headers, representative.path, representative.kind, query)
+    }
+
+    const collectionItem = collectionItemRefForId(id)
+    if (collectionItem) {
+      if (collectionItem.mediaType === 'movie') {
+        const movie = getMovieByTmdbId(collectionItem.tmdbId) ?? await fetchMovieByTmdbId(collectionItem.tmdbId)
+        if (!movie) return reply.code(404).send()
+        if (isLogo && movie.logoPath) return sendImageUrl(reply, headers, movie.logoPath, 'logo', query)
+        if (isThumb && movie.backdropPath) return sendImageUrl(reply, headers, movie.backdropPath, 'backdrop', query)
+        if (isBackdrop && movie.backdropPath) return sendImageUrl(reply, headers, movie.backdropPath, 'backdrop', query)
+        if (movie.posterPath) return sendImageUrl(reply, headers, movie.posterPath, 'poster', query)
+        return reply.code(404).send()
+      }
+
+      const show = getShowByTmdbId(collectionItem.tmdbId) ?? await fetchShowByTmdbId(collectionItem.tmdbId)
+      if (!show) return reply.code(404).send()
+      if (isLogo && show.logoPath) return sendImageUrl(reply, headers, show.logoPath, 'logo', query)
+      if (isThumb && show.backdropPath) return sendImageUrl(reply, headers, show.backdropPath, 'backdrop', query)
+      if (isBackdrop && show.backdropPath) return sendImageUrl(reply, headers, show.backdropPath, 'backdrop', query)
+      if (show.posterPath) return sendImageUrl(reply, headers, show.posterPath, 'poster', query)
+      return reply.code(404).send()
     }
 
     const folderSlug = idToTraktFolderSlug(id)
@@ -4089,10 +4264,12 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       }
     }
 
+    const collectionItem = collectionItemRefForId(id)
+    if (collectionItem?.mediaType === 'show') return reply.code(404).send({ error: 'Not playable' })
+
     // Episode playback
     const epRef = idToEpisode(id)
     if (epRef) {
-      if (isLibraryItemHidden('show', epRef.showTmdbId)) return reply.code(404).send({ error: 'Not found' })
       const show = getShowByTmdbId(epRef.showTmdbId) ?? await fetchShowByTmdbId(epRef.showTmdbId)
       if (!show?.imdbId) return reply.code(404).send({ error: 'No IMDb ID for this show' })
       if (!canUserAccessShow(user, show)) return reply.code(404).send({ error: 'Not found' })
@@ -4168,12 +4345,12 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       }
     }
 
-    const tmdbId = idToTmdb(id)
+    const tmdbId = collectionItem?.mediaType === 'movie' ? collectionItem.tmdbId : idToTmdb(id)
     if (!tmdbId) return reply.code(404).send({ error: 'Not found' })
     const movie = getMovieByTmdbId(tmdbId) ?? await fetchMovieByTmdbId(tmdbId)
     if (!movie?.imdbId) return reply.code(404).send({ error: 'No IMDb ID for this title' })
     if (!canUserAccessMovie(user, movie)) return reply.code(404).send({ error: 'Not found' })
-    if (!isMovieVisibleToLibrary(movie)) {
+    if (!(collectionItem?.mediaType === 'movie' ? isMovieAvailable(movie) : isMovieVisibleToLibrary(movie))) {
       return reply.code(409).send({ error: 'Title not yet available', message: 'Not Yet Released' })
     }
 
@@ -4257,9 +4434,11 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       return reply.redirect(signedPlaybackUrlForMediaSource(origin, playPath, mediaSourceId), 302)
     }
 
+    const collectionItem = collectionItemRefForId(id)
+    if (collectionItem?.mediaType === 'show') return reply.code(404).send()
+
     const epRef = idToEpisode(id)
     if (epRef) {
-      if (isLibraryItemHidden('show', epRef.showTmdbId)) return reply.code(404).send()
       const show = getShowByTmdbId(epRef.showTmdbId) ?? await fetchShowByTmdbId(epRef.showTmdbId)
       if (!show?.imdbId) return reply.code(404).send()
       if (!canUserAccessShow(user, show)) return reply.code(404).send()
@@ -4277,11 +4456,13 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       return reply.redirect(signedPlaybackUrlForMediaSource(origin, playPath, mediaSourceId), 302)
     }
 
-    const tmdbId = idToTmdb(id)
+    const tmdbId = collectionItem?.mediaType === 'movie' ? collectionItem.tmdbId : idToTmdb(id)
     const movie = tmdbId ? (getMovieByTmdbId(tmdbId) ?? await fetchMovieByTmdbId(tmdbId)) : null
     if (!movie?.imdbId) return reply.code(404).send()
     if (!canUserAccessMovie(user, movie)) return reply.code(404).send()
-    if (!isMovieVisibleToLibrary(movie)) return reply.code(409).send({ error: 'Title not yet available', message: 'Not Yet Released' })
+    if (!(collectionItem?.mediaType === 'movie' ? isMovieAvailable(movie) : isMovieVisibleToLibrary(movie))) {
+      return reply.code(409).send({ error: 'Title not yet available', message: 'Not Yet Released' })
+    }
     const playPath = `/play/${movie.imdbId}`
     return reply.redirect(signedPlaybackUrlForMediaSource(origin, playPath, mediaSourceId), 302)
   })

@@ -342,6 +342,15 @@ CREATE TABLE IF NOT EXISTS hidden_library_items (
 );
 CREATE INDEX IF NOT EXISTS hidden_library_items_media ON hidden_library_items(media_type, tmdb_id);
 
+CREATE TABLE IF NOT EXISTS hidden_source_items (
+  source_key TEXT    NOT NULL,
+  media_type TEXT    NOT NULL CHECK (media_type IN ('movie', 'show')),
+  tmdb_id    INTEGER NOT NULL,
+  hidden_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+  PRIMARY KEY (source_key, media_type, tmdb_id)
+);
+CREATE INDEX IF NOT EXISTS hidden_source_items_media ON hidden_source_items(source_key, media_type, tmdb_id);
+
 CREATE TABLE IF NOT EXISTS manual_show_subscriptions (
   show_tmdb_id           INTEGER PRIMARY KEY,
   mode                   TEXT    NOT NULL CHECK (mode IN ('all', 'latest')),
@@ -1995,6 +2004,33 @@ export function unhideLibraryItem(mediaType: MediaType, tmdbId: number): number 
   return info.changes
 }
 
+export function isSourceItemHidden(sourceKey: string, mediaType: MediaType, tmdbId: number): boolean {
+  const row = getDb().prepare(`
+    SELECT 1
+    FROM hidden_source_items
+    WHERE source_key = ? AND media_type = ? AND tmdb_id = ?
+    LIMIT 1
+  `).get(sourceKey, mediaType, tmdbId)
+  return !!row
+}
+
+export function hideSourceItem(sourceKey: string, mediaType: MediaType, tmdbId: number): void {
+  getDb().prepare(`
+    INSERT INTO hidden_source_items (source_key, media_type, tmdb_id, hidden_at)
+    VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+    ON CONFLICT(source_key, media_type, tmdb_id) DO UPDATE SET
+      hidden_at = excluded.hidden_at
+  `).run(sourceKey, mediaType, tmdbId)
+}
+
+export function unhideSourceItem(sourceKey: string, mediaType: MediaType, tmdbId: number): number {
+  const info = getDb().prepare(`
+    DELETE FROM hidden_source_items
+    WHERE source_key = ? AND media_type = ? AND tmdb_id = ?
+  `).run(sourceKey, mediaType, tmdbId)
+  return info.changes
+}
+
 export function listHiddenLibraryItems(limit = 200, offset = 0): HiddenLibraryItem[] {
   const rows = getDb().prepare(`
     SELECT media_type, tmdb_id, hidden_at
@@ -2094,10 +2130,12 @@ export function removeSourceKey(sourceKey: string, mediaType: MediaType): number
     ORDER BY tmdb_id ASC
   `).all(sourceKey, mediaType) as { tmdb_id: number }[]).map(r => r.tmdb_id)
 
-  if (!tmdbIds.length) return []
-
   db.prepare(`
     DELETE FROM source_items
+    WHERE source_key = ? AND media_type = ?
+  `).run(sourceKey, mediaType)
+  db.prepare(`
+    DELETE FROM hidden_source_items
     WHERE source_key = ? AND media_type = ?
   `).run(sourceKey, mediaType)
 
@@ -2207,6 +2245,7 @@ export function pruneOrphanedMovies(tmdbIds: number[]): number {
     db.prepare(`DELETE FROM movie_release_preferences WHERE movie_tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
     db.prepare(`DELETE FROM manual_movie_availability_overrides WHERE movie_tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
     db.prepare(`DELETE FROM hidden_library_items WHERE media_type = 'movie' AND tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
+    db.prepare(`DELETE FROM hidden_source_items WHERE media_type = 'movie' AND tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
     db.prepare(`DELETE FROM movies WHERE tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
   })()
   return orphaned.length
@@ -2224,6 +2263,7 @@ export function pruneOrphanedShows(tmdbIds: number[]): number {
   db.transaction(() => {
     db.prepare(`DELETE FROM manual_show_subscriptions WHERE show_tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
     db.prepare(`DELETE FROM hidden_library_items WHERE media_type = 'show' AND tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
+    db.prepare(`DELETE FROM hidden_source_items WHERE media_type = 'show' AND tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
     db.prepare(`DELETE FROM episodes WHERE show_tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
     db.prepare(`DELETE FROM seasons WHERE show_tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
     db.prepare(`DELETE FROM shows WHERE tmdb_id IN (${sqlPlaceholders(orphaned.length)})`).run(...orphaned)
