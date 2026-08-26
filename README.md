@@ -96,6 +96,10 @@ Search results can always include synced Fetcherr library items. When Stremio se
 
 This branch also preserves a separate Infuse workaround for version discovery. Some Infuse library views only request compact list items and do not request their detail records, so Fetcherr never gets the opportunity to resolve and expose the real Stremio-backed versions. When **Media source selection** is enabled, Fetcherr advertises two lightweight discovery markers on movie and episode list items; when Infuse follows up with the detail or playback request, those markers are replaced by the real filtered and renamed playable sources. Series folders remain non-playable, so discovery markers belong on their episode items rather than on the series itself. The markers are not separate transcodes or quality profiles, and the `A`/`B` names are discovery signals only. Library enumeration performs no provider probing; actual sources are resolved just in time when Infuse requests them. Provider responses are cached briefly and duplicate in-flight probes are coalesced. This is client-specific experimental behavior and should be evaluated independently before proposing it upstream.
 
+### Experimental Infuse collection deletion
+
+Admin users can delete configured Trakt and MDBList list items from Infuse when those lists are exposed as folders or collections. The delete removes the list from Fetcherr's persisted configuration, removes its local source rows, and prunes titles that no longer have any remaining source. It does not delete the remote Trakt or MDBList list. The aggregate **Collections** container and generated Discover categories remain non-deletable.
+
 ## Connecting VidHub
 
 Add Fetcherr as a Jellyfin server in VidHub. If prompted for an Emby endpoint, use `http://YOUR_SERVER:9990/emby`.

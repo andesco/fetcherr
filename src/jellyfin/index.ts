@@ -26,7 +26,7 @@ import { mdblistListPathFromUrl } from '../mdblist.js'
 import { fetchStremioMeta, searchStremioMetas, type StremioMediaType, type StremioMeta } from '../sootio.js'
 import { searchTraktMetas } from '../trakt.js'
 import { PLAYBACK_PROFILES, playbackProfileForKey, type PlaybackProfile } from '../playback-profiles.js'
-import { removeLibraryItem } from '../library-actions.js'
+import { removeConfiguredList, removeLibraryItem } from '../library-actions.js'
 
 // ── ID helpers ────────────────────────────────────────────────────────────────
 // Real Jellyfin uses GUIDs for all IDs. Infuse validates this client-side.
@@ -874,14 +874,14 @@ function mdblistCollectionTypeForUrl(url: string): 'movies' | 'tvshows' | 'boxse
   return 'boxsets'
 }
 
-function buildMdblistCollectionItem(entry: MdblistListEntry, count: number) {
+function buildMdblistCollectionItem(entry: MdblistListEntry, count: number, userId = DEFAULT_ADMIN_USER_ID) {
   const path = mdblistListPathFromUrl(entry.url)
   const id = mdblistCollectionIdFromPath(path)
   const name = nameForMdblistUrl(entry.url)
   return {
     Id: id, ServerId: SERVER_GUID, Name: name, SortName: name.toLowerCase(),
     Type: 'CollectionFolder', CollectionType: mdblistCollectionTypeForUrl(entry.url), IsFolder: true,
-    CanDelete: false, CanDownload: false, PlayAccess: 'Full',
+    CanDelete: canDeleteLibraryItem(userId), CanDownload: false, PlayAccess: 'Full',
     ChildCount: count, RecursiveItemCount: count,
     ImageTags: { Primary: 'mdblist', Backdrop: 'mdblist' },
     UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false, Key: id },
@@ -891,7 +891,7 @@ function buildMdblistCollectionItem(entry: MdblistListEntry, count: number) {
 function mdblistCollectionItems(user: AppUser) {
   return config.mdblistLists
     .filter(e => mdblistListPresentation(e).showAsCollection)
-    .map(e => buildMdblistCollectionItem(e, mdblistFolderMembers(user, e.url).length))
+    .map(e => buildMdblistCollectionItem(e, mdblistFolderMembers(user, e.url).length, user.id))
 }
 
 type CollectionMember = { mediaType: 'movie' | 'show'; tmdbId: number; sourcePosition?: number; syncedAt?: string }
@@ -920,6 +920,24 @@ function idToMdblistCollectionListUrl(id: string): string | null {
   if (!id.match(/^00000000-0000-4000-8009-[0-9a-f]{12}$/i)) return null
   const entry = config.mdblistLists.find(e => mdblistCollectionIdFromPath(mdblistListPathFromUrl(e.url)) === id)
   return entry?.url ?? null
+}
+
+type ConfiguredListTarget = { type: 'trakt' | 'mdblist'; key: string }
+
+function configuredListTargetForId(id: string): ConfiguredListTarget | null {
+  const traktCollectionSlug = idToTraktCollectionSlug(id)
+  if (traktCollectionSlug) return { type: 'trakt', key: traktCollectionSlug }
+
+  const traktFolderSlug = idToTraktFolderSlug(id)
+  if (traktFolderSlug) return { type: 'trakt', key: traktFolderSlug }
+
+  const mdblistCollectionUrl = idToMdblistCollectionListUrl(id)
+  if (mdblistCollectionUrl) return { type: 'mdblist', key: mdblistCollectionUrl }
+
+  const mdblistFolderUrl = idToMdblistListUrl(id)
+  if (mdblistFolderUrl) return { type: 'mdblist', key: mdblistFolderUrl }
+
+  return null
 }
 
 function humanizeMdblistPath(path: string): string {
@@ -1074,14 +1092,14 @@ async function mdblistFolderContents(listUrl: string, user: AppUser, sortBy?: st
   return sortMdblistFolderItems(items, sortBy, sortOrder)
 }
 
-function buildMdblistFolderItem(listUrl: string, count: number) {
+function buildMdblistFolderItem(listUrl: string, count: number, userId = DEFAULT_ADMIN_USER_ID) {
   const path = mdblistListPathFromUrl(listUrl)
   const id = mdblistFolderIdFromPath(path)
   const name = nameForMdblistUrl(listUrl)
   return {
     Id: id, ServerId: SERVER_GUID, Name: name, SortName: name.toLowerCase(),
     Type: 'CollectionFolder', CollectionType: 'boxsets', IsFolder: true,
-    CanDelete: false, CanDownload: false, PlayAccess: 'Full',
+    CanDelete: canDeleteLibraryItem(userId), CanDownload: false, PlayAccess: 'Full',
     ChildCount: count, RecursiveItemCount: count,
     ImageTags: { Primary: 'mdblist', Backdrop: 'mdblist' },
     UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false, Key: id },
@@ -1109,7 +1127,7 @@ function traktCollectionImageTags(slug: string): Record<string, string> {
   return { Primary: `trakt-list:${slug}`, Backdrop: `trakt-list:${slug}` }
 }
 
-function buildTraktCollectionItem(slug: string, members: CollectionMember[]) {
+function buildTraktCollectionItem(slug: string, members: CollectionMember[], userId = DEFAULT_ADMIN_USER_ID) {
   const name = humanizeCollectionSlug(slug)
   return {
     Id:                 traktCollectionSlugToId(slug),
@@ -1119,7 +1137,7 @@ function buildTraktCollectionItem(slug: string, members: CollectionMember[]) {
     Type:               'BoxSet',
     CollectionType:     'boxsets',
     IsFolder:           true,
-    CanDelete:          false,
+    CanDelete:          canDeleteLibraryItem(userId),
     CanDownload:        false,
     PlayAccess:         'Full',
     ChildCount:         members.length,
@@ -1129,13 +1147,13 @@ function buildTraktCollectionItem(slug: string, members: CollectionMember[]) {
   }
 }
 
-function buildTraktFolderItem(slug: string, count: number) {
+function buildTraktFolderItem(slug: string, count: number, userId = DEFAULT_ADMIN_USER_ID) {
   const id = traktFolderSlugToId(slug)
   const name = humanizeCollectionSlug(slug.split('/').pop() ?? slug)
   return {
     Id: id, ServerId: SERVER_GUID, Name: name, SortName: name.toLowerCase(),
     Type: 'CollectionFolder', CollectionType: 'boxsets', IsFolder: true,
-    CanDelete: false, CanDownload: false, PlayAccess: 'Full',
+    CanDelete: canDeleteLibraryItem(userId), CanDownload: false, PlayAccess: 'Full',
     ChildCount: count, RecursiveItemCount: count,
     ImageTags: traktCollectionImageTags(slug),
     UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false, Key: id },
@@ -1143,7 +1161,7 @@ function buildTraktFolderItem(slug: string, count: number) {
 }
 
 function traktCollectionToItem(slug: string, user: AppUser) {
-  return buildTraktCollectionItem(slug, collectionMembersForUser(user, slug))
+  return buildTraktCollectionItem(slug, collectionMembersForUser(user, slug), user.id)
 }
 
 async function traktCollectionContents(slug: string, user: AppUser) {
@@ -1182,7 +1200,7 @@ function traktCollectionSummariesForUser(user: AppUser): TraktCollectionSummary[
     .filter(slug => isTraktEntryCollection(slug))
     .map(slug => {
       const members = collectionMembersForUser(user, slug)
-      return { slug, members, item: buildTraktCollectionItem(slug, members) }
+      return { slug, members, item: buildTraktCollectionItem(slug, members, user.id) }
     })
     .filter(summary => summary.members.length > 0)
 
@@ -2821,8 +2839,8 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
         UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false, Key: SHOWS_FOLDER_ID },
       },
       ...(hasAnyCollections() ? [traktCollectionsFolderToItem(user)] : []),
-      ...config.traktLists.filter(slug => isTraktEntryVisible(slug)).map(slug => buildTraktFolderItem(slug, collectionMembersForUser(user, slug).length)),
-      ...config.mdblistLists.filter(entry => isMdblistEntryVisible(entry)).map(entry => buildMdblistFolderItem(entry.url, mdblistFolderMembers(user, entry.url).length)),
+      ...config.traktLists.filter(slug => isTraktEntryVisible(slug)).map(slug => buildTraktFolderItem(slug, collectionMembersForUser(user, slug).length, user.id)),
+      ...config.mdblistLists.filter(entry => isMdblistEntryVisible(entry)).map(entry => buildMdblistFolderItem(entry.url, mdblistFolderMembers(user, entry.url).length, user.id)),
       ...(isDiscoverFolderVisible() ? [buildDiscoverRootFolderItem(user)] : []),
     ]
     return {
@@ -3077,8 +3095,8 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
           UserData: { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false, Key: SHOWS_FOLDER_ID },
         },
         ...(hasAnyCollections() ? [traktCollectionsFolderToItem(user)] : []),
-        ...config.traktLists.filter(slug => isTraktEntryVisible(slug)).map(slug => buildTraktFolderItem(slug, collectionMembersForUser(user, slug).length)),
-        ...config.mdblistLists.filter(entry => isMdblistEntryVisible(entry)).map(entry => buildMdblistFolderItem(entry.url, mdblistFolderMembers(user, entry.url).length)),
+        ...config.traktLists.filter(slug => isTraktEntryVisible(slug)).map(slug => buildTraktFolderItem(slug, collectionMembersForUser(user, slug).length, user.id)),
+        ...config.mdblistLists.filter(entry => isMdblistEntryVisible(entry)).map(entry => buildMdblistFolderItem(entry.url, mdblistFolderMembers(user, entry.url).length, user.id)),
         ...(isDiscoverFolderVisible() ? [buildDiscoverRootFolderItem(user)] : []),
       ]
       return {
@@ -3379,7 +3397,7 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
 
     const folderSlug = idToTraktFolderSlug(id)
     if (folderSlug && isTraktEntryVisible(folderSlug)) {
-      return buildTraktFolderItem(folderSlug, collectionMembersForUser(currentUser, folderSlug).length)
+      return buildTraktFolderItem(folderSlug, collectionMembersForUser(currentUser, folderSlug).length, currentUser.id)
     }
     const collectionSlug = idToTraktCollectionSlug(id)
     if (collectionSlug && isTraktEntryCollection(collectionSlug)) {
@@ -3389,12 +3407,12 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     const mdblistCollectionUrl = mdblistCollectionUrlForId(id)
     if (mdblistCollectionUrl) {
       const entry = config.mdblistLists.find(e => e.url === mdblistCollectionUrl)
-      if (entry) return buildMdblistCollectionItem(entry, mdblistFolderMembers(currentUser, mdblistCollectionUrl).length)
+      if (entry) return buildMdblistCollectionItem(entry, mdblistFolderMembers(currentUser, mdblistCollectionUrl).length, currentUser.id)
     }
 
     const mdblistUrl = mdblistFolderUrlForId(id)
     if (mdblistUrl) {
-      return buildMdblistFolderItem(mdblistUrl, mdblistFolderMembers(currentUser, mdblistUrl).length)
+      return buildMdblistFolderItem(mdblistUrl, mdblistFolderMembers(currentUser, mdblistUrl).length, currentUser.id)
     }
 
     const stremioEpisode = idToStremioEpisode(id)
@@ -3558,6 +3576,21 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     const user = requireRequestUser(headers, reply)
     if (!user) return
     if (user.role !== 'admin') return reply.code(403).send({ error: 'Admin access required' })
+
+    const configuredList = configuredListTargetForId(itemId)
+    if (configuredList) {
+      try {
+        const result = removeConfiguredList(configuredList.type, configuredList.key)
+        app.log.info(
+          `library: removed configured ${configuredList.type} list "${configuredList.key}" via Jellyfin` +
+          ` (${result.removedSourceKeys.length} source keys, ${result.prunedMovies} movies, ${result.prunedShows} shows pruned)`,
+        )
+        return reply.code(204).send()
+      } catch (err) {
+        app.log.warn(`library: failed to remove configured ${configuredList.type} list "${configuredList.key}" via Jellyfin: ${String(err)}`)
+        return reply.code(500).send({ error: 'Unable to remove configured list' })
+      }
+    }
 
     const showTmdbId = idToShowTmdb(itemId)
     const movieTmdbId = idToMovieTmdb(itemId)
