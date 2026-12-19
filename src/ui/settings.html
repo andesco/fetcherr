@@ -265,14 +265,30 @@
   <!-- Trakt -->
   <section class="section" id="trakt">
     <div class="section-title">Trakt</div>
+    <p class="field-note" id="traktSetupHint">Optional: connect your own Trakt app to sync watchlists and watched status. The server owner sets this up once for this Fetcherr installation. New apps only need a Client ID.</p>
+    <details class="field-note trakt-setup-guide" id="traktSetupGuide">
+      <summary>Trakt setup and reconnect help</summary>
+      <ol>
+        <li>Sign in at <a href="https://developer.trakt.tv" target="_blank" rel="noopener noreferrer">Trakt Developer</a>, open <strong>My Apps</strong>, and create an app. Complete GitHub verification if requested.</li>
+        <li>Give it a name such as <strong>Fetcherr Personal</strong>. Choose <strong>Development</strong>, enter exactly <code>http://localhost:9990</code> under Redirect URIs, and leave Allowed origins blank.</li>
+        <li>Paste the new app's <strong>Client ID</strong> below. Leave Client Secret blank if Trakt did not issue one.</li>
+        <li>Choose your sync options, then click <strong>Connect Trakt</strong>. Open the displayed activation link, enter the device code, and approve access with the app owner's Trakt account or an invited account.</li>
+        <li>Keep this page open until the status shows <strong>Connected</strong>. Fetcherr then starts a background sync; check Dashboard or Logs for its result.</li>
+      </ol>
+      <p><strong>Using a VPS or HTTPS?</strong> Keep the registered URI exactly <code>http://localhost:9990</code>, without a trailing slash, even if your server uses another address or port. Development is for your private integration. Device login does not open a localhost callback; keep your normal Fetcherr server URL.</p>
+      <p><strong>Only seeing PKCE guidance?</strong> Fetcherr uses Trakt's device-code login and supports Client ID-only apps. You do not need a client secret or a public callback URL for this setup.</p>
+      <p><strong>Reconnecting an older app?</strong> Update its registered redirect URI to <code>http://localhost:9990</code> and click Connect Trakt again. Existing client secrets are supported. Changing the Client ID clears the old authorization and removes the old secret unless you enter a new one.</p>
+      <p><strong>Code expired, 401, or invalid_grant?</strong> Click Connect Trakt and approve a fresh code. For <strong>403 Forbidden</strong>, check the Client ID and app approval in Trakt Developer; ask Trakt support about restricted or missing apps. If Trakt reports a connected-app limit, review Connected Apps in your Trakt account.</p>
+      <p>Credentials persist in Fetcherr's data volume. You do not need a separate Trakt app for each Fetcherr user or player. See <a href="https://developer.trakt.tv/docs/authentication-oauth" target="_blank" rel="noopener noreferrer">Trakt's authentication guide</a> for current requirements.</p>
+    </details>
     <div class="field-grid field">
       <div>
         <label for="traktClientId">Client ID</label>
-        <input id="traktClientId" placeholder="Trakt client ID">
+        <input id="traktClientId" placeholder="Paste your app’s Client ID" aria-describedby="traktSetupHint">
       </div>
       <div>
-        <label for="traktClientSecret">Client Secret</label>
-        <input id="traktClientSecret" type="password" placeholder="Trakt client secret">
+        <label for="traktClientSecret">Client Secret (optional)</label>
+        <input id="traktClientSecret" type="password" placeholder="Leave blank for Client ID-only apps">
       </div>
     </div>
     <div class="status-row">
@@ -1069,7 +1085,7 @@
     document.getElementById('showAddDefaultMode').value = d.showAddDefaultMode || 'all'
     document.getElementById('movieReleaseMode').value = d.movieReleaseMode || 'digital'
     document.getElementById('traktClientId').value     = d.traktClientId     || ''
-    setSecretPlaceholder('traktClientSecret', hasStoredTraktClientSecret, 'Trakt client secret')
+    setSecretPlaceholder('traktClientSecret', hasStoredTraktClientSecret, 'Leave blank for Client ID-only apps')
     document.getElementById('traktWatchlistMovies').checked = d.traktWatchlistMovies !== false
     document.getElementById('traktWatchlistShows').checked = d.traktWatchlistShows !== false
     document.getElementById('traktWatchHistory').checked = d.traktWatchHistory === true
@@ -1589,7 +1605,7 @@
         callout.style.display = 'none'
         setPill('traktStatus', 'Connected', 'ok')
         document.getElementById('traktMeta').textContent = 'Trakt connected successfully'
-        showOut('Trakt connected. Your watchlist will sync on the next scheduled run.', 'success')
+        showOut('Trakt connected. Library sync is starting; check Dashboard or Logs for progress.', 'success')
         loadTraktLists()
       }
     }, 5000)

@@ -1657,12 +1657,12 @@ function canDeleteLibraryItem(userId: string): boolean {
   return userId === DEFAULT_ADMIN_USER_ID || getUserById(userId)?.role === 'admin'
 }
 
-function showToSeriesItem(s: Show, userId = DEFAULT_ADMIN_USER_ID, itemId = showTmdbToId(s.tmdbId)) {
+function showToSeriesItem(s: Show, userId = DEFAULT_ADMIN_USER_ID, itemId = showTmdbToId(s.tmdbId), allSeasons = false) {
   const genres: string[] = JSON.parse(s.genres || '[]')
   const id = itemId
   const ud = getUserData(id, userId)
   const showMode = getEffectiveShowMode(s.tmdbId)
-  const childCount = showMode.mode === 'latest' ? 1 : s.numSeasons
+  const childCount = !allSeasons && showMode.mode === 'latest' ? 1 : s.numSeasons
   const posterTag = s.posterPath ? s.posterPath.replace(/\W/g, '').slice(0, 16) : undefined
   const thumbTag = (s.backdropPath || s.posterPath) ? (s.backdropPath || s.posterPath).replace(/\W/g, '').slice(0, 16) : undefined
   const logoTag = s.logoPath ? s.logoPath.replace(/\W/g, '').slice(0, 16) : undefined
@@ -1810,6 +1810,11 @@ function searchMovieAutoplayItem(item: Record<string, unknown>): Record<string, 
   const copy = { ...item }
   const providerIds = copy.ProviderIds as Record<string, unknown> | undefined
   const tmdbId = providerIds?.Tmdb
+  const runtimeTicks = typeof copy.RunTimeTicks === 'number' && Number.isFinite(copy.RunTimeTicks)
+    ? copy.RunTimeTicks
+    : 90 * 60 * 10_000_000
+  const hasPlaybackIdentity = Boolean(providerIds?.Imdb || providerIds?.Stremio)
+  const virtualMediaSources = virtualProfileMediaSources(String(copy.Id ?? ''), runtimeTicks, hasPlaybackIdentity)
   copy.PlayAccess = 'Full'
   copy.IsPlayable = true
   copy.CanDownload = true
@@ -1819,9 +1824,15 @@ function searchMovieAutoplayItem(item: Record<string, unknown>): Record<string, 
     ? `fetcherr://tmdb/movie/${encodeURIComponent(String(tmdbId))}`
     : `fetcherr://search/movie/${encodeURIComponent(String(copy.Id ?? 'unknown'))}`)
   copy.EnableMediaSourceDisplay = true
-  delete copy.MediaSources
-  delete copy.AlternateMediaSources
-  delete copy.MediaSourceCount
+  if (virtualMediaSources.length) {
+    copy.MediaSources = virtualMediaSources
+    copy.AlternateMediaSources = virtualMediaSources
+    copy.MediaSourceCount = virtualMediaSources.length
+  } else {
+    delete copy.MediaSources
+    delete copy.AlternateMediaSources
+    delete copy.MediaSourceCount
+  }
   return copy
 }
 
@@ -1971,6 +1982,7 @@ function stremioEpisodeToItem(series: StremioMeta, episode: StremioMeta) {
 function movieToSearchItem(m: Movie) {
   const genres: string[] = JSON.parse(m.genres || '[]')
   const id = searchMovieTmdbToId(m.tmdbId)
+  const runtimeTicks = (m.runtimeMins || 90) * 60 * 10_000_000
   const posterTag = m.posterPath ? m.posterPath.replace(/\W/g, '').slice(0, 16) : undefined
   const thumbTag = (m.backdropPath || m.posterPath) ? (m.backdropPath || m.posterPath).replace(/\W/g, '').slice(0, 16) : undefined
   const logoTag = m.logoPath ? m.logoPath.replace(/\W/g, '').slice(0, 16) : undefined
@@ -2000,6 +2012,7 @@ function movieToSearchItem(m: Movie) {
     PremiereDate:       jellyfinPremiereDate(m.releaseDate || m.digitalReleaseDate),
     DateCreated:        m.syncedAt,
     Etag:               movieItemEtag(m),
+    RunTimeTicks:       runtimeTicks,
     IsFolder:           false,
     ImageTags:          {
       ...(posterTag ? { Primary: posterTag } : {}),
@@ -2010,7 +2023,7 @@ function movieToSearchItem(m: Movie) {
     BackdropImageTags:  m.backdropPath ? [m.backdropPath.replace(/\W/g, '').slice(0, 16)] : [],
     ParentId:           FOLDER_ID,
     ProviderIds:        { Imdb: m.imdbId || undefined, Tmdb: String(m.tmdbId) },
-    UserData:           userDataForItem(id, { played: false, playCount: 0, positionTicks: 0, lastPlayedDate: '' }),
+    UserData:           userDataForItem(id, { played: false, playCount: 0, positionTicks: 0, lastPlayedDate: '' }, runtimeTicks),
   }
 }
 
@@ -2060,10 +2073,10 @@ function showToSearchSeriesItem(s: Show) {
   }
 }
 
-function visibleSeasonsForShow(show: Show): Season[] {
+function visibleSeasonsForShow(show: Show, allSeasons = false): Season[] {
   const seasons = getSeasonsForShow(show.tmdbId)
   const showMode = getEffectiveShowMode(show.tmdbId)
-  if (showMode.mode !== 'latest' || !showMode.activeSeasonNumber) return seasons
+  if (allSeasons || showMode.mode !== 'latest' || !showMode.activeSeasonNumber) return seasons
   return seasons.filter(s => s.seasonNumber === showMode.activeSeasonNumber)
 }
 
@@ -2071,8 +2084,8 @@ function allAiredEpisodesForShow(show: Show): Episode[] {
   return getSeasonsForShow(show.tmdbId).flatMap(s => getAiredEpisodesForSeason(show.tmdbId, s.seasonNumber))
 }
 
-function visibleAiredEpisodesForShow(show: Show): Episode[] {
-  return visibleSeasonsForShow(show).flatMap(s => getAiredEpisodesForSeason(show.tmdbId, s.seasonNumber))
+function visibleAiredEpisodesForShow(show: Show, allSeasons = false): Episode[] {
+  return visibleSeasonsForShow(show, allSeasons).flatMap(s => getAiredEpisodesForSeason(show.tmdbId, s.seasonNumber))
 }
 
 function getFirstEpisodeOfFirstUnplayedSeason(show: Show, userId: string): Episode | null {
@@ -2365,7 +2378,7 @@ async function buildSearchResultItems(
 
   const combined = withoutExcludedLocationTypes([
     ...localMovies.map(movie => searchMovieAutoplayItem(movieToSearchItem(movie) as Record<string, unknown>)),
-    ...localShows.map(show => showToSeriesItem(show, user.id)),
+    ...localShows.map(show => showToSeriesItem(show, user.id, undefined, searchOnly)),
     ...stremioSearchItems,
   ], excludedLocationTypes)
 
@@ -3098,8 +3111,8 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       const show = getShowByTmdbId(seriesRef) ?? await fetchShowByTmdbId(seriesRef)
       if (!show) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
       if (!canUserAccessShow(user, show)) return { Items: [], TotalRecordCount: 0, StartIndex: offset }
-      await ensureShowSeasonsCached(show).catch(() => {})
-      const seasons = visibleSeasonsForShow(show)
+      await ensureShowSeasonsCached(show, Boolean(opts.searchOnly)).catch(() => {})
+      const seasons = visibleSeasonsForShow(show, Boolean(opts.searchOnly))
       return { Items: seasons.map(s => seasonToItem(s, show, user.id)), TotalRecordCount: seasons.length, StartIndex: offset }
     }
 
@@ -3112,7 +3125,7 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       if (!getEpisodesForSeason(show.tmdbId, seasonRef.seasonNum).length) {
         await fetchAndCacheSeasonDetails(show.tmdbId, seasonRef.seasonNum).catch(() => {})
       }
-      const visibleSeasonNums = new Set(visibleSeasonsForShow(show).map(s => s.seasonNumber))
+      const visibleSeasonNums = new Set(visibleSeasonsForShow(show, Boolean(opts.searchOnly)).map(s => s.seasonNumber))
       const episodes = visibleSeasonNums.has(seasonRef.seasonNum)
         ? getAiredEpisodesForSeason(show.tmdbId, seasonRef.seasonNum)
         : []
@@ -3656,7 +3669,7 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       const show = getShowByTmdbId(showTmdbId) ?? await fetchShowByTmdbId(showTmdbId)
       if (!show) return reply.code(404).send({ error: 'Not found' })
       if (!canUserAccessShow(currentUser, show)) return reply.code(404).send({ error: 'Not found' })
-      return showToSeriesItem(show, currentUser.id)
+      return showToSeriesItem(show, currentUser.id, undefined, Boolean(opts.searchOnly))
     }
 
     // Movie
@@ -3795,7 +3808,7 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     }
     const searchShowTmdbId = idToSearchShowTmdb(seriesId)
     if (searchShowTmdbId) return { Items: [], TotalRecordCount: 0, StartIndex: 0 }
-    return withReadCache(`show-seasons:${user.id}:${seriesId}`, async () => {
+    return withReadCache(`show-seasons:${Boolean(opts.searchOnly)}:${user.id}:${seriesId}`, async () => {
       const collectionItem = collectionItemRefForId(seriesId)
       const showTmdbId = collectionItem?.mediaType === 'show' ? collectionItem.tmdbId : idToShowTmdb(seriesId)
       if (!showTmdbId) return reply.code(404).send({ error: 'Not found' })
@@ -3803,8 +3816,8 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
       const show = getShowByTmdbId(showTmdbId) ?? await fetchShowByTmdbId(showTmdbId)
       if (!show) return reply.code(404).send({ error: 'Not found' })
       if (!canUserAccessShow(user, show)) return reply.code(404).send({ error: 'Not found' })
-      await ensureShowSeasonsCached(show).catch(() => {})
-      const seasons = visibleSeasonsForShow(show)
+      await ensureShowSeasonsCached(show, Boolean(opts.searchOnly)).catch(() => {})
+      const seasons = visibleSeasonsForShow(show, Boolean(opts.searchOnly))
       return { Items: seasons.map(s => seasonToItem(s, show, user.id)), TotalRecordCount: seasons.length, StartIndex: 0 }
     })
   })
@@ -3838,7 +3851,7 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
     }
     const searchShowTmdbId = idToSearchShowTmdb(seriesId)
     if (searchShowTmdbId) return { Items: [], TotalRecordCount: 0, StartIndex: 0 }
-    return withReadCache(`show-episodes:${user.id}:${seriesId}:${SeasonId ?? 'all'}`, async () => {
+    return withReadCache(`show-episodes:${Boolean(opts.searchOnly)}:${user.id}:${seriesId}:${SeasonId ?? 'all'}`, async () => {
       const collectionItem = collectionItemRefForId(seriesId)
       const pathSeasonRef = idToSeason(seriesId)
       const showTmdbId = pathSeasonRef?.showTmdbId ?? (collectionItem?.mediaType === 'show' ? collectionItem.tmdbId : idToShowTmdb(seriesId))
@@ -3855,15 +3868,15 @@ export async function jellyfinRoutes(app: FastifyInstance, opts: JellyfinRouteOp
         if (!getEpisodesForSeason(show.tmdbId, seasonRef.seasonNum).length) {
           await fetchAndCacheSeasonDetails(show.tmdbId, seasonRef.seasonNum).catch(() => {})
         }
-        const visibleSeasonNums = new Set(visibleSeasonsForShow(show).map(s => s.seasonNumber))
+        const visibleSeasonNums = new Set(visibleSeasonsForShow(show, Boolean(opts.searchOnly)).map(s => s.seasonNumber))
         const episodes = visibleSeasonNums.has(seasonRef.seasonNum)
           ? getAiredEpisodesForSeason(show.tmdbId, seasonRef.seasonNum)
           : []
         return { Items: episodes.map(e => episodeToItem(e, show, user.id)), TotalRecordCount: episodes.length, StartIndex: 0 }
       }
 
-      await ensureShowSeasonsCached(show).catch(() => {})
-      const allEpisodes = visibleAiredEpisodesForShow(show)
+      await ensureShowSeasonsCached(show, Boolean(opts.searchOnly)).catch(() => {})
+      const allEpisodes = visibleAiredEpisodesForShow(show, Boolean(opts.searchOnly))
       return { Items: allEpisodes.map(e => episodeToItem(e, show, user.id)), TotalRecordCount: allEpisodes.length, StartIndex: 0 }
     })
   })

@@ -24,7 +24,7 @@ import {
 import { config } from '../config.js'
 import { collectStreamProviderUrls, normalizeListPresentation, normalizeSootioUrl, parseAudioLanguage, parseBooleanSetting, parseDiscoverPresentationMode, parseFoldersSetting, serializeFoldersSetting, parseEnglishStreamMode, parseMdblistLists, parseMediaSourceLimit, parseMovieReleaseMode, parseShowAddDefaultMode, parseStreamProviderUrls, parseStreamRankingMode, parseStremioSearchSource, parseTraktLists, type ListPresentation } from '../config.js'
 import { fetchMovieByTmdbId, fetchMovieCollection, fetchShowByTmdbId, ensureShowSeasonsCached } from '../tmdb.js'
-import { cleanupRemovedTraktListSources, fetchTraktUserLists } from '../trakt.js'
+import { cleanupRemovedTraktListSources, fetchTraktUserLists, setTraktClientCredentials } from '../trakt.js'
 import { cleanupRemovedMdblistListSources, normalizeMdblistEntries } from '../mdblist.js'
 import { syncAllDiscoverCategories, removeAllDiscoverSourceItems } from '../discover.js'
 import { getProviderFetchMetrics } from '../sootio.js'
@@ -839,8 +839,14 @@ export async function uiRoutes(app: FastifyInstance) {
     const user = currentUiUser(req as never)
     if (!user || user.role !== 'admin') return reply.code(403).send({ error: 'Admin access required' })
     const body = (req.body ?? {}) as Record<string, string | string[] | boolean>
+    if (typeof body.traktClientId === 'string' || typeof body.traktClientSecret === 'string') {
+      setTraktClientCredentials(
+        typeof body.traktClientId === 'string' ? body.traktClientId : config.traktClientId,
+        typeof body.traktClientSecret === 'string' ? body.traktClientSecret : undefined,
+      )
+    }
     const editable: (keyof typeof config)[] = [
-      'sootioUrl', 'tmdbApiKey', 'tvdbApiKey', 'serverUrl', 'traktClientId', 'traktClientSecret', 'mdblistApiKey',
+      'sootioUrl', 'tmdbApiKey', 'tvdbApiKey', 'serverUrl', 'mdblistApiKey',
     ]
     for (const key of editable) {
       if (typeof body[key] === 'string') {

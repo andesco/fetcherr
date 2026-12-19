@@ -685,9 +685,10 @@ export async function refreshShowMetadataIfNeeded(show: Show): Promise<void> {
 
 /**
  * Ensure all seasons for a show are cached in DB.
- * Fetches any season not yet present.
+ * Fetches any season not yet present. Explicit search can include all seasons
+ * regardless of the library subscription mode.
  */
-export async function ensureShowSeasonsCached(show: Show): Promise<void> {
+export async function ensureShowSeasonsCached(show: Show, allSeasons = false): Promise<void> {
   let effectiveShow = show
   let cached = getSeasonsForShow(show.tmdbId)
   const cachedLatestSeason = latestSeasonNumber(cached)
@@ -701,7 +702,7 @@ export async function ensureShowSeasonsCached(show: Show): Promise<void> {
   const cachedByNumber = new Map(cached.map(season => [season.seasonNumber, season]))
   const showMode = getEffectiveShowMode(effectiveShow.tmdbId)
   const latestKnownSeasonNumber = effectiveShow.numSeasons > 0 ? effectiveShow.numSeasons : (showMode.activeSeasonNumber || 0)
-  const seasonNumbers = showMode.mode === 'latest'
+  const seasonNumbers = !allSeasons && showMode.mode === 'latest'
     ? [...new Set([showMode.activeSeasonNumber || latestKnownSeasonNumber, latestKnownSeasonNumber])].filter(n => n > 0)
     : Array.from({ length: effectiveShow.numSeasons }, (_, idx) => idx + 1)
   const activeSeasonNumber = seasonNumbers.reduce((max, n) => Math.max(max, n), 0)

@@ -3,6 +3,10 @@ import { fetchStremioMeta, type StremioMeta, type StremioMediaType } from './soo
 import { DEFAULT_ADMIN_USER_ID, getDb, getSetting, hasAnySourceItem, listSourceKeys, pruneOrphanedMovies, pruneOrphanedShows, removeSourceKey, replaceSourceItems, setSetting, syncPlayed, upsertManualShowSubscription } from './db.js'
 import { fetchMovieByTmdbId, fetchShowByTmdbId } from './tmdb.js'
 
+// Private per-installation apps register this loopback URI. Device login itself
+// does not open a callback listener, but token refresh uses the registered URI.
+const TRAKT_REDIRECT_URI = 'http://localhost:9990'
+
 const TRAKT_MOVIES_SOURCE = 'trakt:watchlist:movies'
 const TRAKT_SHOWS_SOURCE = 'trakt:watchlist:shows'
 
@@ -87,10 +91,27 @@ function saveToken(accessToken: string, refreshToken: string, expiresAt: Date): 
   clearTraktAuthError()
 }
 
+/** Keep tokens and optional secrets tied to the app that issued them. */
+export function setTraktClientCredentials(clientId: string, clientSecret?: string): void {
+  const nextClientId = clientId.trim()
+  const changed = nextClientId !== config.traktClientId
+  const nextSecret = clientSecret?.trim() ?? (changed ? '' : config.traktClientSecret)
+  initTokenSchema()
+  getDb().transaction(() => {
+    setSetting('traktClientId', nextClientId)
+    setSetting('traktClientSecret', nextSecret)
+    if (changed) {
+      getDb().prepare('DELETE FROM trakt_tokens').run()
+      clearTraktAuthError()
+    }
+  })()
+  config.traktClientId = nextClientId
+  config.traktClientSecret = nextSecret
+}
+
 // ── Auth error tracking ──────────────────────────────────────────────────────
-// Trakt free accounts now allow only one connected Community App — connecting
-// another app revokes fetcherr's token immediately, independent of its expiry.
-// Track that here so it survives restarts and can be surfaced in the UI/logs.
+// Persist authentication failures so reconnect instructions survive restarts
+// and can be surfaced in the UI and logs.
 
 const AUTH_ERROR_KEY = 'trakt_auth_error'
 
@@ -118,7 +139,7 @@ function assertTraktOk(status: number, action: string): void {
   if (status === 200) return
   if (status === 401) {
     recordTraktAuthError(
-      `Trakt returned 401 on ${action} — the connection was revoked (free accounts allow only one connected app at a time). Reconnect Trakt.`
+      `Trakt returned 401 on ${action} — authorization is no longer valid. Reconnect Trakt.`
     )
   }
   throw new Error(`Trakt ${status} ${action}`)
@@ -135,7 +156,8 @@ async function traktRequest(
   let lastError: Error | null = null
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const res = await fetch(`https://api.trakt.tv${path}`, {
+      const origin = path.startsWith('/oauth/') ? 'https://auth.trakt.tv' : 'https://api.trakt.tv'
+      const res = await fetch(`${origin}${path}`, {
         method,
         headers: {
           'trakt-api-version': '2',
@@ -177,11 +199,12 @@ async function traktRequest(
 // ── Token lifecycle ────────────────────────────────────────────────────────────
 
 async function refreshAccessToken(refreshToken: string): Promise<StoredToken> {
+  const clientId = config.traktClientId
   const { status, data } = await traktRequest('POST', '/oauth/token', {
     refresh_token: refreshToken,
     client_id:     config.traktClientId,
-    client_secret: config.traktClientSecret,
-    redirect_uri:  'urn:ietf:wg:oauth:2.0:oob',
+    ...(config.traktClientSecret ? { client_secret: config.traktClientSecret } : {}),
+    redirect_uri:  TRAKT_REDIRECT_URI,
     grant_type:    'refresh_token',
   })
   if (status !== 200) {
@@ -189,13 +212,14 @@ async function refreshAccessToken(refreshToken: string): Promise<StoredToken> {
     const errorCode = (data as { error?: string } | null)?.error
     if (status === 401 || (status === 400 && errorCode === 'invalid_grant')) {
       recordTraktAuthError(
-        `Trakt refresh token was rejected (${errorCode ?? status}) — reconnect Trakt (free accounts allow only one connected app at a time). ${detail}`.trim()
+        `Trakt refresh token was rejected (${errorCode ?? status}) — reconnect Trakt. ${detail}`.trim()
       )
     }
     throw new Error(`Token refresh failed: ${status}${detail}`)
   }
   const d = data as { access_token: string; refresh_token: string; expires_in: number; created_at: number }
   const expiresAt = new Date((d.created_at + d.expires_in) * 1000)
+  if (config.traktClientId !== clientId) throw new Error('Trakt app changed during token refresh')
   saveToken(d.access_token, d.refresh_token, expiresAt)
   return { accessToken: d.access_token, refreshToken: d.refresh_token, expiresAt }
 }
@@ -332,10 +356,12 @@ export async function startDeviceAuth(): Promise<{
   instructions: DeviceAuthStart
   approved: Promise<void>
 }> {
-  if (!config.traktClientId || !config.traktClientSecret) {
-    throw new Error('TRAKT_CLIENT_ID and TRAKT_CLIENT_SECRET must be set')
+  if (!config.traktClientId) {
+    throw new Error('Trakt Client ID must be set')
   }
 
+  const clientId = config.traktClientId
+  const clientSecret = config.traktClientSecret
   const { status, data } = await traktRequest('POST', '/oauth/device/code', {
     client_id: config.traktClientId,
   })
@@ -354,6 +380,10 @@ export async function startDeviceAuth(): Promise<{
     let   timer: ReturnType<typeof setTimeout>
 
     async function poll() {
+      if (config.traktClientId !== clientId) {
+        reject(new Error('Trakt app changed — restart Connect Trakt'))
+        return
+      }
       if (Date.now() > deadline) {
         reject(new Error('Device auth expired — restart with POST /trakt/auth'))
         return
@@ -361,9 +391,13 @@ export async function startDeviceAuth(): Promise<{
       try {
         const { status: s, data: d } = await traktRequest('POST', '/oauth/device/token', {
           code:          dc.device_code,
-          client_id:     config.traktClientId,
-          client_secret: config.traktClientSecret,
+          client_id:     clientId,
+          ...(clientSecret ? { client_secret: clientSecret } : {}),
         })
+        if (config.traktClientId !== clientId) {
+          reject(new Error('Trakt app changed — restart Connect Trakt'))
+          return
+        }
         if (s === 200) {
           const t = d as DeviceTokenResponse
           const expiresAt = new Date((t.created_at + t.expires_in) * 1000)

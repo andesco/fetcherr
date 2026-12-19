@@ -90,7 +90,7 @@ getDb()
   if (s.tvdbApiKey)         config.tvdbApiKey          = s.tvdbApiKey
   if (s.serverUrl)          config.serverUrl           = s.serverUrl
   if (s.traktClientId)      config.traktClientId       = s.traktClientId
-  if (s.traktClientSecret)  config.traktClientSecret   = s.traktClientSecret
+  if (s.traktClientSecret != null) config.traktClientSecret   = s.traktClientSecret
   if (s.traktLists != null) config.traktLists          = parseTraktLists(s.traktLists)
   if (s.traktListModes != null) config.traktListModes  = parseTraktListModes(s.traktListModes)
   if (s.traktWatchlistMovies != null) config.traktWatchlistMovies = parseBooleanSetting(s.traktWatchlistMovies, true)

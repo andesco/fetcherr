@@ -513,6 +513,28 @@ label {
   line-height: 1.55;
 }
 
+.trakt-setup-guide {
+  margin: 12px 0 18px;
+}
+
+.trakt-setup-guide summary {
+  color: var(--muted-strong);
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.trakt-setup-guide ol {
+  padding-left: 22px;
+}
+
+.trakt-setup-guide li + li {
+  margin-top: 6px;
+}
+
+.trakt-setup-guide p {
+  margin: 10px 0;
+}
+
 .input-row {
   display: flex;
   gap: 8px;

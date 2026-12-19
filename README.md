@@ -12,7 +12,7 @@ Fetcherr should only be used with media you own, have lawfully obtained, or are 
 - TMDB API key
 - Real-Debrid or TorBox API key
 - Stremio add-on with playable streams (e.g. AIOStreams, Comet, Debridio)
-- Optional: TVDB API key, Trakt client ID/secret, MDBList API key
+- Optional: TVDB API key, Trakt Client ID (Client Secret optional), MDBList API key
 
 ## Quick Start
 
@@ -44,8 +44,60 @@ Open `http://YOUR_SERVER:9990/ui/setup-admin`, create an admin account, then ent
    - TMDB API key
    - Real-Debrid or TorBox API key, if using a supported debrid provider
    - One or more Stremio add-on manifest URLs (AIOStreams, Comet, Debridio, etc.)
-4. Optionally add Trakt or MDBList credentials to sync watchlists
+4. Optionally [connect a personal Trakt app](#personal-trakt-app) or add MDBList credentials to sync watchlists
 5. Connect your client (see below)
+
+### Personal Trakt App
+
+Trakt is optional. Each installation owner who wants Trakt sync registers their own private app and connects their Trakt account once. You do not need a separate Trakt app for each Fetcherr user, Apple TV, or media player. The registration belongs to the installation owner; Fetcherr does not supply a shared Client ID.
+
+#### 1. Register your app on Trakt
+
+Sign in to the [Trakt developer portal](https://developer.trakt.tv), open **My Apps**, and create an app. Complete the portal's GitHub verification when prompted. Use these settings:
+
+| Field | Value |
+|---|---|
+| App name | A name you recognize, such as `Fetcherr Personal` |
+| Description | Optional, for example `Sync my Trakt watchlist and viewing history with my personal Fetcherr server.` |
+| App type | **Development** |
+| Redirect URIs | **`http://localhost:9990`** |
+| Allowed origins | Leave blank |
+
+Development is appropriate for a private integration even when Fetcherr runs on a VPS or behind an HTTPS reverse proxy. Trakt limits sign-in to the app owner and invited users. Register the exact URI above, with no trailing slash: Fetcherr sends it when refreshing tokens. Keep it unchanged if you use a different Fetcherr port, IP address, or domain.
+
+Fetcherr uses Trakt's **device-code login**: you approve a code on Trakt's website. It does not redirect your browser to localhost or require a callback listener or a publicly accessible port. Your actual Fetcherr address and `SERVER_URL` should remain your normal server URL. The developer portal's PKCE guidance describes a separate browser redirect flow; you can use Fetcherr's device login with just the Client ID.
+
+#### 2. Connect the app in Fetcherr
+
+1. Copy the **Client ID** from your new Trakt app.
+2. Open Fetcherr **Settings → Trakt** and paste it into **Client ID**. Leave **Client Secret** blank for a Client ID-only app. Older server-side apps that issued a secret can still supply it.
+3. Choose which watchlists and watched status you want to sync.
+4. Click **Connect Trakt**. This saves the entered credentials and displays an activation link and a device code.
+5. Open that link, sign in to the Trakt account that owns the Development app (or an invited account), enter the code, and approve access.
+6. Keep Fetcherr's Settings page open until it shows **Connected**. Authorization starts a background library sync; check Dashboard or Logs for the result.
+
+Credentials and tokens persist in Fetcherr's database. Keep the `/app/data` volume across container updates. You normally only reconnect if authorization expires or is revoked, the Trakt app changes, or Trakt requires a fresh login.
+
+#### Existing installations and reconnecting
+
+Update an older app registration's redirect URI to `http://localhost:9990`, then click **Connect Trakt** and approve a fresh code. You can retain an existing Client Secret. [Trakt's authentication migration](https://developer.trakt.tv/docs/authentication-oauth) invalidated legacy refresh tokens, so affected sessions need a one-time reconnect.
+
+When switching to a different Client ID, Fetcherr clears the previous authorization and removes the old secret unless you supply a new one. Changing the Client ID requires approving the new app; saving it alone does not sign you in.
+
+#### Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| The portal only shows a Client ID | This is supported. Leave Client Secret blank and use **Connect Trakt**. |
+| App creation requests GitHub verification | Complete verification through the Developer panel in Trakt's portal. |
+| Code expired or authorization was cancelled | Click **Connect Trakt** again and approve the new code. |
+| `401`, `invalid_grant`, or `session not found` | Reconnect to obtain fresh authorization. Check the registered localhost URI if token refresh fails. |
+| `403 Forbidden` | Check that the Client ID matches an existing, approved app in the developer portal. A 403 alone does not establish that a VIP subscription is required. If the app is restricted or missing, ask Trakt support to review it. |
+| Trakt reports a connected-app limit | Review **Trakt Settings → Apps → Connected Apps** and the account's current limits before retrying authorization. |
+| Development app refuses another account | Sign in as its owner or invite that account through Trakt. |
+| Connected, but library updates fail | Check Fetcherr Logs for the sync error. Authorization and library sync are separate steps. |
+
+See Trakt's [app registration guide](https://developer.trakt.tv/docs/create-an-app), [authentication guide](https://developer.trakt.tv/docs/authentication-oauth), and [API status codes](https://developer.trakt.tv/docs/status-codes) for current requirements.
 
 ### Add-on Providers
 
